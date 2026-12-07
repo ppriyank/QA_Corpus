@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import time
 import sys
 from pathlib import Path
 from typing import Any, Optional, Tuple
@@ -13,10 +14,8 @@ from typing import Any, Optional, Tuple
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "outputs"
 DEFAULT_ANSWER_SHEET = OUTPUT_DIR / "qasper-train-answer-reference.csv"
-DEFAULT_PREDICTIONS = [
-    OUTPUT_DIR / "qwen3-vl-reranker-train-predictions.shard0.jsonl",
-    OUTPUT_DIR / "qwen3-vl-reranker-train-predictions.shard1.jsonl",
-]
+# Every shard file of the train run (one per GPU), whatever the GPU count.
+DEFAULT_PREDICTIONS = sorted(OUTPUT_DIR.glob("qwen3-vl-reranker-train-predictions.shard*.jsonl"))
 DEFAULT_METRICS = OUTPUT_DIR / "qwen-retrieval-accuracy.json"
 DEFAULT_DETAILS = OUTPUT_DIR / "qwen-retrieval-accuracy-per-question.csv"
 REFERENCE_FIELDS = {
@@ -121,14 +120,42 @@ def load_available_references(
     return available, len(seen_question_ids), excluded
 
 
+DUPLICATES_DROPPED: list[dict[str, str]] = []
+
+
 def load_predictions(paths: list[Path]) -> dict[str, dict[str, Any]]:
+    """Load prediction files. A question repeated WITHIN one file is an error.
+    A question found in several files (e.g. leftovers from an earlier run
+    with a different GPU count) keeps its newest record (by `timestamp`,
+    else the file's modification time), and each drop is reported."""
+    if not paths:
+        raise SystemExit("No prediction files given or found (expected outputs/"
+                         "qwen3-vl-reranker-train-predictions.shard*.jsonl).")
     predictions: dict[str, dict[str, Any]] = {}
     for path in paths:
-        load_prediction_file(path, predictions)
+        for question_id, prediction in load_prediction_file(path).items():
+            old = predictions.get(question_id)
+            if old is not None:
+                keep_new = prediction["_written"] >= old["_written"]
+                kept, dropped = (prediction, old) if keep_new else (old, prediction)
+                DUPLICATES_DROPPED.append({
+                    "question_id": question_id,
+                    "kept": kept["_source"],
+                    "dropped": dropped["_source"],
+                })
+                prediction = kept
+            predictions[question_id] = prediction
+    if DUPLICATES_DROPPED:
+        print(f"WARNING: {len(DUPLICATES_DROPPED)} question(s) appear in more than one "
+              "prediction file; the newest record of each is used "
+              "(listed under duplicate_predictions_dropped). Old shard files from "
+              "earlier runs are the usual cause.", file=sys.stderr)
     return predictions
 
 
-def load_prediction_file(path: Path, predictions: dict[str, dict[str, Any]]) -> None:
+def load_prediction_file(path: Path) -> dict[str, dict[str, Any]]:
+    predictions: dict[str, dict[str, Any]] = {}
+    file_time = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(path.stat().st_mtime))
     with path.open(encoding="utf-8") as file:
         for line_number, line in enumerate(file, start=1):
             if not line.strip():
@@ -142,9 +169,15 @@ def load_prediction_file(path: Path, predictions: dict[str, dict[str, Any]]) -> 
                 )
             if question_id in predictions:
                 raise ValueError(
-                    f"{path}:{line_number} repeats question {question_id}."
+                    f"{path}:{line_number} repeats question {question_id} "
+                    "within the same file."
                 )
+            prediction["_source"] = f"{path}:{line_number}"
+            # Records from older runs have no timestamp: use the file's
+            # modification time (same format, so strings compare in time order).
+            prediction["_written"] = prediction.get("timestamp") or file_time
             predictions[question_id] = prediction
+    return predictions
 
 
 def ranked_location_keys(
@@ -445,6 +478,8 @@ def main() -> None:
         "questions_excluded_breakdown": excluded,
         "prediction_records": len(predictions),
         "missing_retrieval_predictions": missing_predictions,
+        "prediction_files": [str(p) for p in args.predictions],
+        "duplicate_predictions_dropped": DUPLICATES_DROPPED,
         "answer_generator_model_ids": sorted(
             {
                 prediction.get("model_id")

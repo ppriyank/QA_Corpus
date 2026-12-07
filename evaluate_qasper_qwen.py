@@ -245,7 +245,7 @@ def write_run_metadata(
     path.write_text(json.dumps(runs, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def load_done(path: Path, model_id: str) -> set[str]:
+def load_done(path: Path, model_id: str, num_shards: int, shard_id: int) -> set[str]:
     done: set[str] = set()
     if not path.exists():
         return done
@@ -258,6 +258,14 @@ def load_done(path: Path, model_id: str) -> set[str]:
                 raise ValueError(
                     f"{path}:{line_number} came from another model; "
                     "use --overwrite or another --output."
+                )
+            sharding = (record.get("settings") or {}).get("sharding")
+            if sharding and sharding != [shard_id, num_shards]:
+                raise ValueError(
+                    f"{path}:{line_number} was written as shard {sharding[0]} of "
+                    f"{sharding[1]}, but this run is shard {shard_id} of {num_shards}. "
+                    "Mixing shard layouts duplicates questions across files: "
+                    "use --overwrite, or delete the old shard files first."
                 )
             done.add(record["question_id"])
     return done
@@ -322,7 +330,9 @@ def main() -> None:
     questions = questions[args.shard_id :: args.num_shards]
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    done = set() if args.overwrite else load_done(args.output, args.reranker_model_id)
+    done = set() if args.overwrite else load_done(
+        args.output, args.reranker_model_id, args.num_shards, args.shard_id
+    )
     todo = [q for q in questions if q[1] not in done]
     print(f"{len(papers)} papers in corpus; {len(questions)} questions in shard; "
           f"{len(todo)} to run.", flush=True)
@@ -558,6 +568,8 @@ def main() -> None:
                     "top_k": args.top_k,
                     "max_paper_tokens": args.max_paper_tokens,
                     "max_passage_tokens": args.max_passage_tokens,
+                    "sharding": [args.shard_id, args.num_shards],
+                    "limit": args.limit,
                 },
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             }

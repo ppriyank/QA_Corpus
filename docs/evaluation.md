@@ -31,3 +31,7 @@ It writes `outputs/qwen-retrieval-accuracy.json` (summary) and `outputs/qwen-ret
   - `figure_caption_correct_incl_references`: also 1 if the predicted paragraph cites the gold figure or table (inferred mapping).
   - Blank means not applicable. A missing prediction scores 0.
 - **Headline numbers:** `systems.qwen_reranked.evidence.{paper,section,passage}.hit_rate@k`.
+- **Several prediction files:** `--predictions` takes several files, and by default reads every `outputs/qwen3-vl-reranker-train-predictions.shard*.jsonl`.
+  - A question repeated within one file is an error.
+  - A question in several files keeps its newest record, by `timestamp` or else the file's modification time. A warning is printed and each drop is listed under `duplicate_predictions_dropped`.
+  - Leftover shard files from a run with a different GPU count are the usual cause. `evaluate_qasper_qwen.py` refuses to resume into a file written with a different shard layout, and `Qwen.sh` warns about extra shard files.

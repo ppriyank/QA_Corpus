@@ -14,6 +14,17 @@ mkdir -p "${OUT}"
 [ -f "${OUT}/qasper-train-answer-reference.csv" ] || \
     "${PY}" answer_sheet_scraper.py --output "${OUT}/qasper-train-answer-reference.csv"
 
+# Shard files from an earlier run with more GPUs would be picked up by the
+# scorer's default (outputs/*shard*.jsonl); warn so they can be removed.
+for f in "${OUT}"/qwen3-vl-reranker-train-predictions.shard*.jsonl; do
+    [ -e "$f" ] || continue
+    idx="${f##*shard}"; idx="${idx%.jsonl}"
+    if [ "${idx}" -ge "${N}" ]; then
+        echo "WARNING: ${f} is from an earlier run with more GPUs; this run uses ${N} shard(s)." >&2
+        echo "         Delete it (or rerun with the same GPUS) to avoid mixing runs." >&2
+    fi
+done
+
 PREDS=()
 for i in $(seq 0 $((N - 1))); do
     PRED="${OUT}/qwen3-vl-reranker-train-predictions.shard${i}.jsonl"
