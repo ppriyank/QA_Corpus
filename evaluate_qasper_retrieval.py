@@ -11,11 +11,14 @@ from pathlib import Path
 from typing import Any, Optional, Tuple
 
 
-DATASET_DIR = Path("/data/priyank/synthetic/Qasper")
-DEFAULT_ANSWER_SHEET = DATASET_DIR / "qasper-train-answer-reference.csv"
-DEFAULT_PREDICTIONS = DATASET_DIR / "qwen3-vl-reranker-train-predictions.jsonl"
-DEFAULT_METRICS = DATASET_DIR / "qwen-retrieval-accuracy.json"
-DEFAULT_DETAILS = DATASET_DIR / "qwen-retrieval-accuracy-per-question.csv"
+OUTPUT_DIR = Path(__file__).resolve().parent / "outputs"
+DEFAULT_ANSWER_SHEET = OUTPUT_DIR / "qasper-train-answer-reference.csv"
+DEFAULT_PREDICTIONS = [
+    OUTPUT_DIR / "qwen3-vl-reranker-train-predictions.shard0.jsonl",
+    OUTPUT_DIR / "qwen3-vl-reranker-train-predictions.shard1.jsonl",
+]
+DEFAULT_METRICS = OUTPUT_DIR / "qwen-retrieval-accuracy.json"
+DEFAULT_DETAILS = OUTPUT_DIR / "qwen-retrieval-accuracy-per-question.csv"
 REFERENCE_FIELDS = {
     "answer_text": "answer_text_locations",
     "evidence": "evidence_references",
@@ -27,7 +30,8 @@ LocationKey = Tuple[str, str, str, str, str, str]
 # title, abstract, or the figure/table block), or the exact passage.
 LEVELS = {
     "paper": lambda key: key[:1],
-    "section": lambda key: key[:3],
+    # A gold "section_heading" reference (no paragraph) is credited by any passage in that section.
+    "section": lambda key: (key[0], "paragraph" if key[1] == "section_heading" else key[1], key[2]),
     "passage": lambda key: key,
 }
 
@@ -83,7 +87,7 @@ def load_available_references(
             for category, field in REFERENCE_FIELDS.items():
                 records = json.loads(row[field] or "[]")
                 for record in records:
-                    if record.get("status") != "found":
+                    if record.get("status") not in ("found", "partially found"):
                         continue
                     for location in record.get("locations", []):
                         key = location_key(row["paper_id"], location)
@@ -117,8 +121,14 @@ def load_available_references(
     return available, len(seen_question_ids), excluded
 
 
-def load_predictions(path: Path) -> dict[str, dict[str, Any]]:
+def load_predictions(paths: list[Path]) -> dict[str, dict[str, Any]]:
     predictions: dict[str, dict[str, Any]] = {}
+    for path in paths:
+        load_prediction_file(path, predictions)
+    return predictions
+
+
+def load_prediction_file(path: Path, predictions: dict[str, dict[str, Any]]) -> None:
     with path.open(encoding="utf-8") as file:
         for line_number, line in enumerate(file, start=1):
             if not line.strip():
@@ -130,17 +140,11 @@ def load_predictions(path: Path) -> dict[str, dict[str, Any]]:
                     f"{path}:{line_number} has no retrieved_passages metadata. "
                     "Regenerate predictions with the updated Qwen evaluation script."
                 )
-            if not isinstance(prediction.get("candidate_passages"), list):
-                raise ValueError(
-                    f"{path}:{line_number} has no candidate_passages metadata. "
-                    "Regenerate predictions with the updated Qwen evaluation script."
-                )
             if question_id in predictions:
                 raise ValueError(
                     f"{path}:{line_number} repeats question {question_id}."
                 )
             predictions[question_id] = prediction
-    return predictions
 
 
 def ranked_location_keys(
@@ -234,6 +238,75 @@ def serialize_location(key: LocationKey, location: dict[str, Any]) -> dict[str, 
     }
 
 
+TOP1_FIELDS = (
+    "paper_correct",
+    "section_correct",
+    "paragraph_correct",
+    "figure_caption_correct",
+    "figure_caption_correct_incl_references",
+)
+
+
+def top1_scores(
+    question: dict[str, Any], prediction: Optional[dict[str, Any]]
+) -> dict[str, Any]:
+    """0/1 scores for the model's single prediction (its top-ranked unit)
+    against the gold EVIDENCE locations, pooled over annotators.
+
+    "" means not applicable: section needs gold evidence, paragraph needs a
+    gold evidence paragraph, figure/caption needs gold figure/table evidence.
+    figure_caption_correct: the predicted unit IS a gold figure/table.
+    ..._incl_references: also 1 if the predicted paragraph cites a gold
+    figure/table (marker mapping from evaluate_qasper_qwen.py, inferred).
+    A missing prediction scores 0 wherever applicable.
+    """
+    gold = question["locations"]["evidence"]
+    passages = (prediction or {}).get("retrieved_passages") or []
+    top = passages[0] if passages else None
+    top_key = location_key(top["paper_id"], top) if top else None
+
+    def score(applicable: bool, correct: bool) -> Any:
+        return "" if not applicable else int(bool(top_key) and correct)
+
+    gold_paragraphs = {k for k in gold if k[1] == "paragraph"}
+    gold_floats = {k for k in gold if k[1] == "figure/table"}
+    referenced = set()
+    if top:
+        for f in (top.get("references") or {}).get("figures_tables", []):
+            if f.get("item_index") is not None:
+                referenced.add((top["paper_id"], "figure/table", str(f["item_index"])))
+    return {
+        "paper_correct": score(True, top_key is not None and top_key[0] == question["paper_id"]),
+        "section_correct": score(
+            bool(gold),
+            top_key is not None
+            and LEVELS["section"](top_key) in {LEVELS["section"](k) for k in gold},
+        ),
+        "paragraph_correct": score(bool(gold_paragraphs), top_key in gold_paragraphs),
+        "figure_caption_correct": score(bool(gold_floats), top_key in gold_floats),
+        "figure_caption_correct_incl_references": score(
+            bool(gold_floats),
+            top_key in gold_floats
+            or bool(referenced & {(k[0], k[1], k[4]) for k in gold_floats}),
+        ),
+    }
+
+
+def top1_summary(
+    questions: dict[str, dict[str, Any]], predictions: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    rows = [top1_scores(q, predictions.get(qid)) for qid, q in questions.items()]
+    summary = {}
+    for field in TOP1_FIELDS:
+        values = [r[field] for r in rows if r[field] != ""]
+        summary[field] = {
+            "correct": sum(values),
+            "scored_questions": len(values),
+            "accuracy": sum(values) / len(values) if values else None,
+        }
+    return summary
+
+
 def write_question_details(
     path: Path,
     questions: dict[str, dict[str, Any]],
@@ -248,6 +321,7 @@ def write_question_details(
         "answer_annotations",
         "gold_location_count",
         "missing_prediction",
+        *TOP1_FIELDS,
         "tfidf_hit_at_k",
         "qwen_paper_hit_at_k",
         "qwen_section_hit_at_k",
@@ -280,6 +354,7 @@ def write_question_details(
                     "gold_location_count": len(relevant),
                     "missing_prediction": prediction is None
                     or not isinstance(prediction.get("retrieved_passages"), list),
+                    **top1_scores(question, prediction),
                     "tfidf_hit_at_k": bool(set(tfidf_top) & set(relevant)),
                     "qwen_paper_hit_at_k": bool(
                         {key[:1] for key in qwen_top} & {key[:1] for key in relevant}
@@ -314,7 +389,10 @@ def parse_ks(value: str) -> list[int]:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--answer-sheet", type=Path, default=DEFAULT_ANSWER_SHEET)
-    parser.add_argument("--predictions", type=Path, default=DEFAULT_PREDICTIONS)
+    parser.add_argument(
+        "--predictions", type=Path, nargs="+", default=DEFAULT_PREDICTIONS,
+        help="One or more prediction JSONL files (e.g. one per GPU shard).",
+    )
     parser.add_argument("--metrics-output", type=Path, default=DEFAULT_METRICS)
     parser.add_argument("--details-output", type=Path, default=DEFAULT_DETAILS)
     parser.add_argument("--ks", type=parse_ks, default=parse_ks("1,3,5,8"))
@@ -330,10 +408,11 @@ def main() -> None:
 
     max_k = max(args.ks)
     systems = {}
-    for system_name, prediction_field in (
-        ("tfidf_candidates", "candidate_passages"),
-        ("qwen_reranked", "retrieved_passages"),
-    ):
+    system_fields = [("qwen_reranked", "retrieved_passages")]
+    # Older search-then-answer prediction files also carry a TF-IDF baseline.
+    if any(isinstance(p.get("candidate_passages"), list) for p in predictions.values()):
+        system_fields.insert(0, ("tfidf_candidates", "candidate_passages"))
+    for system_name, prediction_field in system_fields:
         systems[system_name] = {}
         for category in (
             "answer_text",
@@ -380,12 +459,15 @@ def main() -> None:
                 if prediction.get("reranker_model_id")
             }
         ),
+        # 0/1 per question for the top-1 prediction; per-question values are
+        # in the details CSV. Gold = evidence locations.
+        "top1_prediction": top1_summary(questions, predictions),
         "k_values": args.ks,
         "systems": systems,
         "notes": [
             "Only answerable questions with at least one located answer, evidence, or highlighted-evidence reference are scored.",
             "A hit requires the retrieved passage to match a gold source location (paper and section/paragraph or figure/table index).",
-            "TF-IDF candidate metrics are the pre-reranking baseline; Qwen metrics use the reranked passages.",
+            "qwen_reranked scores the model's own ranked locations (retrieved_passages). tfidf_candidates appears only for old prediction files that contain candidate_passages.",
             "Levels: paper = gold paper id; section = paper + source type + section index (title, abstract, and the figure/table block are one section each); passage = exact paragraph or figure/table item. Top-k is taken over distinct units at each level.",
             "section_given_paper reports section hit@k only over questions whose gold paper appears in the top-k passages.",
             "figure_table uses only figure/table evidence locations. Gold locations are pooled across annotators; a hit means any annotator's location was retrieved, and recall is over the pooled set.",
@@ -405,3 +487,29 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+# ---------------------------------------------------------------------------
+# How to run
+#
+#   conda activate QA_Corpus
+#   cd ~/QA_Corpus
+#
+#   # 1) ground-truth answer sheet (once):
+#   python answer_sheet_scraper.py --output outputs/qasper-train-answer-reference.csv
+#   # 2) Qwen predictions (see the end of evaluate_qasper_qwen.py / Qwen.sh)
+#   # 3) score retrieval only (no answer scoring):
+#   python evaluate_qasper_retrieval.py \
+#       --answer-sheet outputs/qasper-train-answer-reference.csv \
+#       --predictions outputs/qwen3-vl-reranker-train-predictions.shard0.jsonl \
+#                     outputs/qwen3-vl-reranker-train-predictions.shard1.jsonl \
+#       --ks 1,3,5,10
+#
+# Outputs (default ./outputs):
+#   qwen-retrieval-accuracy.json               summary metrics
+#   qwen-retrieval-accuracy-per-question.csv   one row per scored question
+#
+# Headline numbers: systems.qwen_reranked.evidence.{paper,section,passage}
+#   .hit_rate@k, plus .section_given_paper. Questions with no prediction count
+#   as misses (missing_retrieval_predictions), so partial runs score low.
+# ---------------------------------------------------------------------------

@@ -1,10 +1,35 @@
-Download dataset Qasper from https://aclanthology.org/2021.naacl-main.365/ on /data/priyank/synthetic/Qasper
+# QA_Corpus: question-only retrieval on QASPER
 
+Data: QASPER v0.3 (https://aclanthology.org/2021.naacl-main.365/), read-only at `/data/priyank/synthetic/Qasper`.
 
+## Files
 
-Agent 1 understands the dataset Qasper kept in /data/priyank/synthetic/Qasper
+| File | What it does |
+|---|---|
+| `setup.sh` | One-time setup on a new server: conda env, data, model, smoke test |
+| `requirements.txt` | Pinned Python packages |
+| `qasper_paper_stats.py` | Per-paper / per-split statistics → `paper-stats.json` |
+| `answer_sheet_scraper.py` | Ground truth: paper, section, paragraph, figure for each answer → `outputs/qasper-train-answer-reference.csv` |
+| `evaluate_qasper_qwen.py` | Qwen3-VL-Reranker-8B sees only the question, picks paper → section → paragraph, plus the figures and citations it references → `outputs/*predictions*.jsonl` |
+| `evaluate_qasper_retrieval.py` | Scores retrieval only: per-question 0/1 for paper, section, paragraph, figure/caption, plus hit@k → `outputs/qwen-retrieval-accuracy*.{json,csv}` |
+| `analyze_qasper_predictions.py` | Correct vs wrong top-1 predictions by annotator, paper size/structure, reference counts, paper and figure position → `outputs/analysis/` |
+| `Qwen.sh` | Runs steps 3–4 on all GPUs |
+| `qasper_refs.py` | Shared helper: resolves TABREF/FIGREF/BIBREF markers |
+| `docs/` | One doc per topic and script: dataset, setup, paper_stats, answer_sheet, prediction, references, evaluation, analyse (start at docs/README.md) |
 
-Agent 2 verify the for the training questions, and given ground truth answers, the answer_sheet_scraper.py dumps 
-1) the correct paper from the corpus 
-2) referenced section from the correct paper 
-3) corpus  answers and figure / caption references 
+## Order to run
+
+```bash
+conda activate QA_Corpus
+cd ~/QA_Corpus
+
+bash setup.sh                                   # 0. only on a new server
+python qasper_paper_stats.py                    # 1. optional: dataset stats
+python answer_sheet_scraper.py                  # 2. ground-truth sheet
+GPUS="0" bash Qwen.sh --limit 20                # 3+4. quick test
+nohup bash Qwen.sh > outputs/qwen-run.log 2>&1 &   # 3+4. full run (~15 h, 2 GPUs)
+tail -f outputs/qwen-shard*.log                 # progress
+python analyze_qasper_predictions.py            # 5. what makes predictions right/wrong
+```
+
+`Qwen.sh` runs step 2 itself if the sheet is missing. Each script ends with a "How to run" comment.
